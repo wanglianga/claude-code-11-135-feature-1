@@ -168,4 +168,43 @@ describe('App DOM 交互（默认回绕程序）', () => {
     // 当前已装载程序仍是回绕程序（身份徽标），失败装载没有改变执行态
     expect(document.querySelector('.identity-name')?.textContent).toContain('回绕检查');
   });
+
+  it('多模块预设：模块与链接面板展示基址/入口，换序后入口 PC 改变', async () => {
+    await renderApp();
+    const select = document.querySelector<HTMLSelectElement>('select[aria-label="选择内置程序"]');
+    await act(async () => {
+      select!.value = 'module-loop';
+      select!.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    await flush(60);
+    expect(document.querySelector('.identity-name')?.textContent).toContain('多模块链接');
+
+    // 打开“模块与链接”页签
+    const moduleTab = Array.from(document.querySelectorAll('button[role="tab"]')).find((b) =>
+      (b.textContent ?? '').includes('模块与链接'),
+    ) as HTMLButtonElement;
+    expect(moduleTab).toBeTruthy();
+    await act(async () => {
+      moduleTab.click();
+    });
+    await flush(30);
+    const panelText = document.body.textContent ?? '';
+    expect(panelText).toContain('程序入口');
+    expect(panelText).toContain('A');
+    expect(panelText).toContain('B');
+    expect(panelText).toContain('C');
+    // loop 最终地址 PC=3
+    expect(panelText).toContain('PC 3');
+
+    // 把 B 上移到第一位（点第一个模块卡片的上移会被禁用；点 B 卡片的上移按钮）
+    const upButtons = Array.from(document.querySelectorAll<HTMLButtonElement>('button[aria-label^="上移模块"]'));
+    expect(upButtons.length).toBe(3);
+    expect(upButtons[0].disabled).toBe(true); // A 已是首位
+    await act(async () => {
+      upButtons[1].click(); // 上移 B
+    });
+    await flush(30);
+    // 换序后入口 start 位于 A（新 base=3），横幅就绪文案显示入口 PC=3
+    expect(document.body.textContent ?? '').toContain('入口 PC=3');
+  });
 });

@@ -42,6 +42,8 @@ export interface BasicBlock {
 
 export interface CompiledProgram {
   programId: string;
+  /** 反向引用已链接程序，使块路径的执行事件也能携带模块/源码映射 */
+  program: LoadedProgram;
   blocks: BasicBlock[];
   /** pc -> 预解码操作，供单步/交互循环按 PC 取用 */
   opByPc: Map<number, DecodedOp>;
@@ -61,11 +63,14 @@ export function compileBlocks(program: LoadedProgram): CompiledProgram {
     if (pc >= 0 && pc < n && !leaderReasons.has(pc)) leaderReasons.set(pc, reason);
   };
 
-  markLeader(0, '程序入口（PC=0）');
+  // 入口指令（导出标签的最终地址）是 leader；无显式入口时仍是 PC=0
+  const entryPc = program.entryPc ?? 0;
+  markLeader(entryPc, entryPc === 0 ? '程序入口（PC=0）' : `程序入口（.ENTRY 最终地址 PC=${entryPc}）`);
   for (const ins of insns) {
     if (ins.op === 'JNZ' && ins.operands.label) {
-      const target = program.labels[ins.operands.label]?.pc;
-      if (target !== undefined) markLeader(target, `JNZ ${ins.operands.label} 的跳转目标`);
+      // 跳转目标一律取链接期重定位结果，而不是汇编期猜测地址
+      const target = program.targetPcByIns[ins.index] ?? program.labels[ins.operands.label]?.pc;
+      if (target !== undefined) markLeader(target, `JNZ ${ins.operands.label} 的重定位目标`);
     }
     if (ins.op === 'JNZ' || ins.op === 'HALT') {
       markLeader(ins.index + 1, `${ins.op} 之后的顺序下一条`);
@@ -106,6 +111,7 @@ export function compileBlocks(program: LoadedProgram): CompiledProgram {
 
   return {
     programId: program.id,
+    program,
     blocks,
     opByPc,
     blockByStart,

@@ -3,7 +3,7 @@
  * 恢复时用存档源码重新汇编并校验程序身份，再回填机器态，
  * 因此刷新页面后仍可回到当时的 PC、寄存器、内存与暂停原因继续调试。
  */
-import { DebugState, EngineMode, MachineState } from './types';
+import { BreakpointIdentity, DebugState, EngineMode, MachineState } from './types';
 import { newId } from './util';
 
 const DB_NAME = 'asm-studio-db';
@@ -22,8 +22,14 @@ export interface SavedSessionRecord {
   /** 装载时的精确源码（恢复后重新汇编） */
   source: string;
   programName: string;
-  /** 断点源码行（1-based） */
+  /** 断点源码行（1-based，全局拼接稿行号；展示与旧存档兼容用） */
   breakpoints: number[];
+  /** 断点的源指令身份：重链接后据此迁移，而不是套用旧数值地址 */
+  breakpointIdentities?: BreakpointIdentity[];
+  /** 链接时的模块顺序（模块名数组）；恢复时用于同序重链接 */
+  moduleOrder?: string[];
+  /** 入口导出符号（无显式入口为 null） */
+  entrySymbol?: string | null;
   mode: EngineMode;
   speedMs: number;
   budget: number;

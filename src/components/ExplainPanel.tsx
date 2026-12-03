@@ -21,7 +21,9 @@ export function ExplainPanel({ studio }: { studio: Studio }) {
           <span className="explain-badge">当前 PC</span>
           {current ? (
             <span className="explain-loc">
-              下标 PC={current.pc} · 源码第 {current.line} 行 · <code>{current.text}</code>
+              下标 PC={current.pc}
+              {program?.sourceMap[current.pc] ? ` · 模块 ${program.sourceMap[current.pc].moduleName}（本地第 ${program.sourceMap[current.pc].localIndex + 1} 条）` : ''}
+              {' '}· 源码第 {current.line} 行 · <code>{current.text}</code>
             </span>
           ) : (
             <span className="explain-loc explain-fetch">PC={m.pc} 越出指令数组（长度 {program?.instructions.length ?? 0}）</span>

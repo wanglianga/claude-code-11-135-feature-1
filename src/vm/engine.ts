@@ -26,11 +26,11 @@ import {
 } from './types';
 import { hex4, regName } from './util';
 
-export function createInitialMachine(): MachineState {
+export function createInitialMachine(entryPc = 0): MachineState {
   return {
     regs: [0, 0, 0, 0],
     mem: new Array<number>(256).fill(0),
-    pc: 0,
+    pc: entryPc,
     steps: 0,
     halted: false,
     fetchError: null,
@@ -97,7 +97,9 @@ export function decodeInstruction(ins: SourceInstruction, program?: LoadedProgra
     case 'JNZ': {
       const rs = ins.operands.regs[0];
       const label = ins.operands.label ?? '';
-      const targetPc = program?.labels[label]?.pc ?? -1;
+      // 链接期已把符号重定位为最终全局指令下标；旧标签表作为兜底
+      const relocated = program?.targetPcByIns?.[ins.index];
+      const targetPc = relocated ?? program?.labels[label]?.pc ?? -1;
       return {
         kind: 'JNZ',
         line,
@@ -108,7 +110,7 @@ export function decodeInstruction(ins: SourceInstruction, program?: LoadedProgra
         text: ins.text,
         explain:
           targetPc >= 0
-            ? `JNZ ${regName(rs)}, ${label}：检查 ${regName(rs)}；若其值非 0，则把 PC 改为标签 ${label} 指向的指令下标 ${targetPc}（跳回循环/分支）；若为 0，则不跳转，PC 加 1 顺序执行下一条。`
+            ? `JNZ ${regName(rs)}, ${label}：检查 ${regName(rs)}；若其值非 0，则把 PC 改为标签 ${label} 经链接重定位后的指令下标 ${targetPc}（跳回循环/分支）；若为 0，则不跳转，PC 加 1 顺序执行下一条。`
             : `JNZ ${regName(rs)}, ${label}：检查 ${regName(rs)}；非 0 跳转到标签 ${label}，否则顺序执行。`,
       };
     }
@@ -181,7 +183,8 @@ export function applyDecoded(machine: MachineState, op: DecodedOp): { machine: M
   return { machine: next, changes: { regs: regChanges, mem: memChanges, pcFrom, pcTo } };
 }
 
-function makeInstructionEvent(seq: number, op: DecodedOp, changes: ChangeSet): TraceEvent {
+function makeInstructionEvent(seq: number, op: DecodedOp, changes: ChangeSet, program?: LoadedProgram): TraceEvent {
+  const mapping = program?.sourceMap?.[op.pc];
   return {
     seq,
     kind: 'instruction',
@@ -191,6 +194,8 @@ function makeInstructionEvent(seq: number, op: DecodedOp, changes: ChangeSet): T
     text: op.text,
     explanation: op.explain,
     changes,
+    moduleName: mapping?.moduleName ?? null,
+    localIndex: mapping?.localIndex ?? null,
   };
 }
 
@@ -207,6 +212,8 @@ function makeFetchResult(machine: MachineState, length: number): StepResult {
     text: `取指失败：PC=${pc}`,
     explanation: `下一次取指的 PC=${pc} 已经超出只读指令数组（长度 ${length}，合法下标 0..${length - 1}）。本次取指没有执行任何指令，寄存器、内存、PC 均保持不变；请检查程序是否缺少 HALT 或跳转目标。`,
     changes: { regs: [], mem: [], pcFrom: pc, pcTo: pc },
+    moduleName: null,
+    localIndex: null,
   };
   return { kind: 'fetch', machine: next, event };
 }
@@ -219,7 +226,7 @@ export function stepDecode(program: LoadedProgram, machine: MachineState): StepR
   const ins = program.instructions[machine.pc];
   const op = decodeInstruction(ins, program);
   const { machine: next, changes } = applyDecoded(machine, op);
-  return { kind: 'instruction', machine: next, event: makeInstructionEvent(next.steps, op, changes) };
+  return { kind: 'instruction', machine: next, event: makeInstructionEvent(next.steps, op, changes, program) };
 }
 
 /**
@@ -227,7 +234,7 @@ export function stepDecode(program: LoadedProgram, machine: MachineState): StepR
  * 取指边界检查与状态转移核心与 stepDecode 完全一致，保证两路状态严格等价。
  */
 export function stepCompiled(
-  compiled: { opByPc: Map<number, DecodedOp>; length: number },
+  compiled: { opByPc: Map<number, DecodedOp>; length: number; program?: LoadedProgram },
   machine: MachineState,
 ): StepResult {
   if (machine.pc < 0 || machine.pc >= compiled.length) {
@@ -239,7 +246,7 @@ export function stepCompiled(
     return makeFetchResult(machine, compiled.length);
   }
   const { machine: next, changes } = applyDecoded(machine, op);
-  return { kind: 'instruction', machine: next, event: makeInstructionEvent(next.steps, op, changes) };
+  return { kind: 'instruction', machine: next, event: makeInstructionEvent(next.steps, op, changes, compiled.program) };
 }
 
 export interface ReferenceRun {
@@ -250,7 +257,7 @@ export interface ReferenceRun {
 
 /** 权威参考执行：纯同步逐条跑到 HALT / 取指错误 / 预算耗尽，供测试与对照。 */
 export function runReference(program: LoadedProgram, maxSteps = 1_000_000): ReferenceRun {
-  let machine = createInitialMachine();
+  let machine = createInitialMachine(program.entryPc ?? 0);
   const events: TraceEvent[] = [];
   for (let i = 0; i < maxSteps; i++) {
     const result = stepDecode(program, machine);
@@ -260,4 +267,27 @@ export function runReference(program: LoadedProgram, maxSteps = 1_000_000): Refe
     if (machine.halted) return { machine, events, stopReason: 'halt' };
   }
   return { machine, events, stopReason: 'budget' };
+}
+
+/**
+ * 调试器溯源：从任一运行指令的 PC 回到模块、源码行与符号。
+ * PC 越界时返回 null（取指错误），绝不把旧数值地址误套到新程序。
+ */
+export function locateAtPc(
+  program: LoadedProgram,
+  pc: number,
+): { moduleName: string; moduleLine: number; localIndex: number; globalLine: number; symbol: string | null } | null {
+  const mapping = program.sourceMap[pc];
+  if (!mapping) return null;
+  // 优先返回裸导出符号名（无 "::"），否则回退到模块命名空间本地标签
+  let symbol: string | null = null;
+  for (const [name, def] of Object.entries(program.labels)) {
+    if (def.pc !== pc) continue;
+    if (!name.includes('::')) {
+      symbol = name;
+      break;
+    }
+    symbol ??= name;
+  }
+  return { ...mapping, symbol };
 }

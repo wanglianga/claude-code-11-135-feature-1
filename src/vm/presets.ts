@@ -119,10 +119,49 @@ export const ERROR_DEMO_PRESET: Preset = {
   ].join('\n'),
 };
 
+/**
+ * 多模块链接演示（对应本题 A/B/C 场景）：
+ * A 两条指令（导出入口 start）、B 三条指令且导出第二条为 loop（其最终全局下标 = A 长度 2 + 本地序号 1 = 3）、
+ * C 显式 .IMPORT loop 并在收尾处引用。模块各自独立本地标签，跨模块引用只在链接期重定位。
+ */
+export const MODULE_LOOP_PRESET: Preset = {
+  id: 'module-loop',
+  name: '多模块链接（A/B/C · 导出导入 loop）',
+  tag: '模块链接',
+  description:
+    'A（2 条，导出 start 并作为 .ENTRY）→ B（3 条，导出第二条指令 loop，最终全局下标 3）→ C（.IMPORT loop 后引用）。' +
+    'R0 从 5 递减到 0：验证模块独立本地标签、显式导出/导入、JNZ 跨模块重定位、入口 PC 重置到导出地址；' +
+    '在 A 前插入一条指令后重链接，loop 全局下标平移到 4，C 的引用自动更新而非沿用旧地址。',
+  source: [
+    '; 多模块链接：A 初始化 / B 计数循环并导出 loop / C 导入 loop 收尾',
+    '.MODULE A',
+    '.EXPORT start',
+    '.ENTRY start',
+    'start:',
+    'MOV R0, 5',
+    'MOV R2, 65535',
+    '',
+    '.MODULE B',
+    '.EXPORT loop',
+    'MOV R1, 0',
+    'loop:',
+    'ADD R0, R2',
+    'JNZ R0, loop',
+    '',
+    '.MODULE C',
+    '.IMPORT loop',
+    'STORE 16, R0',
+    'JNZ R0, loop',
+    'HALT',
+    '',
+  ].join('\n'),
+};
+
 export const PRESETS: Preset[] = [
   WRAP_PRESET,
   HOT_LOOP_PRESET,
   SUM_LOAD_PRESET,
+  MODULE_LOOP_PRESET,
   FALL_OFF_PRESET,
   ERROR_DEMO_PRESET,
 ];

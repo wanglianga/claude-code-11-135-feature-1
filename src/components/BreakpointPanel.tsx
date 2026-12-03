@@ -1,18 +1,22 @@
 import { Studio } from '../vm/studio';
 
-/** 断点列表：按源码行列出，标注该行对应的指令；可单行移除或全部清除。 */
+/**
+ * 断点列表：按“源指令身份（模块 + 模块内指令序号）”组织，
+ * 重链接后自动迁移到新全局行；无法对应的标“待重挂”，绝不套用旧数值地址。
+ */
 export function BreakpointPanel({ studio }: { studio: Studio }) {
   const s = studio.snap;
-  const lines = s.breakpointLines;
   const program = s.program;
+  const pending = s.pendingBreakpoints;
 
   const instructionAtLine = (line: number) => program?.instructions.find((i) => i.line === line) ?? null;
 
-  if (lines.length === 0) {
+  if (s.breakpointIdentities.length === 0) {
     return (
       <div className="tab-empty">
         暂无断点。在左侧编辑器行号槽点击任意<b>含指令的行</b>即可设置断点；
-        连续运行会在执行目标指令前暂停。从断点继续时只绕过本次断点一次，循环再次到达会重新命中。
+        连续运行会在执行目标指令前暂停。断点按<b>模块 + 模块内指令序号</b>登记，
+        模块变长、换序或重链接后自动迁移到新地址，不会把旧 PC 数值套到新程序。
       </div>
     );
   }
@@ -20,24 +24,23 @@ export function BreakpointPanel({ studio }: { studio: Studio }) {
   return (
     <div className="bp-panel">
       <div className="bp-toolbar">
-        <span className="bp-count">共 {lines.length} 个断点</span>
-        <button type="button" className="btn btn-ghost btn-sm" onClick={() => lines.forEach((l) => studio.toggleBreakpoint(l))}>
-          全部清除
-        </button>
+        <span className="bp-count">
+          共 {s.breakpointIdentities.length} 个断点{s.breakpointLines.length !== s.breakpointIdentities.length ? `（${s.breakpointLines.length} 个生效 / ${pending.length} 个待重挂）` : ''}
+        </span>
       </div>
       <ul className="bp-list">
-        {lines.map((line) => {
+        {s.breakpointLines.map((line) => {
           const ins = instructionAtLine(line);
           return (
-            <li key={line} className="bp-item">
+            <li key={`active-${line}`} className="bp-item">
               <span className="bp-dot bp-dot-solid" />
               <span className="bp-line">第 {line} 行</span>
               {ins ? (
                 <code className="bp-ins">
-                  PC={ins.index} · {ins.text}
+                  {ins.moduleName ? `[${ins.moduleName}] ` : ''}本地#{(ins.localIndex ?? 0) + 1} · PC={ins.index} · {ins.text}
                 </code>
               ) : (
-                <span className="bp-warn">该行没有指令（标签声明/空行/注释），不会触发</span>
+                <span className="bp-warn">该行没有指令</span>
               )}
               <button
                 type="button"
@@ -51,6 +54,31 @@ export function BreakpointPanel({ studio }: { studio: Studio }) {
           );
         })}
       </ul>
+
+      {pending.length > 0 ? (
+        <div className="bp-pending">
+          <div className="bp-pending-head">待重挂断点（新映像中找不到同源指令，未套用旧地址）</div>
+          <ul className="bp-list">
+            {pending.map((p) => (
+              <li key={`pending-${p.identity.moduleName}-${p.identity.localIndex}`} className="bp-item bp-item-pending">
+                <span className="bp-dot bp-dot-pending" />
+                <span className="bp-line">
+                  [{p.identity.moduleName}] 本地#{p.identity.localIndex + 1}
+                </span>
+                <span className="bp-warn">{p.reason}</span>
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-sm bp-remove"
+                  onClick={() => studio.removePendingBreakpoint(p.identity.moduleName, p.identity.localIndex)}
+                  aria-label="移除待重挂断点"
+                >
+                  移除
+                </button>
+              </li>
+            ))}
+          </ul>
+        </div>
+      ) : null}
     </div>
   );
 }

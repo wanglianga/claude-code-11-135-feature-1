@@ -19,7 +19,7 @@ export function describePause(debug: DebugState, program: LoadedProgram | null):
         tone: 'idle',
         title: '已装载 · 就绪',
         detail: program
-          ? `「${program.name}」共 ${length} 条指令，PC=0，R0–R3 与内存 0–255 全部为零。可单步观察每条指令，或连续运行。`
+          ? `「${program.name}」共 ${length} 条指令，入口 PC=${program.entryPc ?? 0}${program.entrySymbol ? `（导出标签 ${program.entrySymbol} 的最终地址）` : ''}，R0–R3 与内存 0–255 全部为零。可单步观察每条指令，或连续运行。`
           : '尚未装载程序。',
       };
     case 'running':

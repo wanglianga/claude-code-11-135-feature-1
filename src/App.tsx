@@ -8,18 +8,20 @@ import { TraceLog } from './components/TraceLog';
 import { BreakpointPanel } from './components/BreakpointPanel';
 import { SavePanel } from './components/SavePanel';
 import { BenchmarkPanel } from './components/BenchmarkPanel';
+import { ModulePanel } from './components/ModulePanel';
 import { HelpCard } from './components/HelpCard';
 import { describePause } from './components/pauseText';
 import { PRESETS } from './vm/presets';
 import type { SavedSessionRecord } from './vm/storage';
 import { hex2, hex4 } from './vm/util';
 
-type TabKey = 'explain' | 'trace' | 'bp' | 'save' | 'bench';
+type TabKey = 'explain' | 'trace' | 'bp' | 'module' | 'save' | 'bench';
 
 const TABS: Array<{ key: TabKey; label: string }> = [
   { key: 'explain', label: '指令解释' },
   { key: 'trace', label: '执行日志' },
   { key: 'bp', label: '断点' },
+  { key: 'module', label: '模块与链接' },
   { key: 'save', label: '存档（IndexedDB）' },
   { key: 'bench', label: '解码 vs 块编译' },
 ];
@@ -43,6 +45,20 @@ export function App() {
   const errorLines = useMemo(() => [...new Set(s.loadErrors.map((e) => e.line))], [s.loadErrors]);
   const pause = describePause(s.debug, s.program);
   const touchedCount = useMemo(() => s.machine.mem.reduce((n, v) => n + (v !== 0 ? 1 : 0), 0), [s.machine]);
+
+  // 每行（1-based）所属模块：仅多模块程序标注，单文件保持经典行号槽外观
+  const lineModule = useMemo<(string | null)[]>(() => {
+    const mods = s.program?.modules ?? [];
+    const total = (s.program?.source ?? draft).split('\n').length;
+    const map: (string | null)[] = new Array(total + 1).fill(null);
+    if (mods.length <= 1) return map;
+    for (const mod of mods) {
+      for (let ln = mod.globalStartLine; ln < mod.globalStartLine + mod.lineCount && ln <= total; ln++) {
+        map[ln] = mod.name;
+      }
+    }
+    return map;
+  }, [s.program, draft]);
 
   // 提示条自动关闭
   useEffect(() => {
@@ -161,7 +177,7 @@ export function App() {
           <button type="button" className="btn" onClick={() => studio.requestPause()} disabled={!running} title="在下一条指令边界暂停（Esc）">
             <IconPause /> 暂停
           </button>
-          <button type="button" className="btn" onClick={() => studio.reset()} disabled={!s.program} title="回到装载初态：PC=0，寄存器/内存全零，清空日志">
+          <button type="button" className="btn" onClick={() => studio.reset()} disabled={!s.program} title="回到装载初态：PC 重置到入口最终地址，寄存器/内存全零，清空日志">
             <IconReset /> 重置
           </button>
         </div>
@@ -240,6 +256,7 @@ export function App() {
               breakpointLines={s.breakpointLines}
               pcLine={pcLine}
               errorLines={errorLines}
+              lineModule={lineModule}
               onToggleBreakpoint={(line) => studio.toggleBreakpoint(line)}
             />
 
@@ -260,6 +277,7 @@ export function App() {
                 <div className="load-ok">
                   <span className="load-ok-icon">✓</span>
                   已装载 <b>{s.program?.instructions.length ?? 0}</b> 条指令、{Object.keys(s.program?.labels ?? {}).length} 个标签
+                  {s.program && s.program.modules.length > 1 ? `、${s.program.modules.length} 个模块（入口 PC=${s.program.entryPc}）` : ''}
                   {draft !== s.program?.source ? (
                     <span className="dirty-tag">编辑稿有未装载修改（执行仍用旧装载程序）</span>
                   ) : (
@@ -365,6 +383,7 @@ export function App() {
               {tab === 'explain' ? <ExplainPanel studio={studio} /> : null}
               {tab === 'trace' ? <TraceLog studio={studio} /> : null}
               {tab === 'bp' ? <BreakpointPanel studio={studio} /> : null}
+              {tab === 'module' ? <ModulePanel studio={studio} /> : null}
               {tab === 'save' ? <SavePanel studio={studio} onRestored={handleRestored} /> : null}
               {tab === 'bench' ? <BenchmarkPanel studio={studio} /> : null}
             </div>

@@ -29,7 +29,9 @@ export function TraceLog({ studio }: { studio: Studio }) {
             ) : (
               <span className={`trace-op trace-op-${(e.op ?? '').toLowerCase()}`}>{e.op}</span>
             )}
-            <span className="trace-loc">L{e.line} · PC={e.pc}</span>
+            <span className="trace-loc">
+              {e.moduleName ? `[${e.moduleName}] ` : ''}L{e.line} · PC={e.pc}
+            </span>
             <code className="trace-text">{e.text}</code>
           </div>
           <div className="trace-explain">{e.explanation}</div>

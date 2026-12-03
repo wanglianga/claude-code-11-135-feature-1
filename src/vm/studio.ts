@@ -15,7 +15,8 @@
  */
 import { compileBlocks, CompiledProgram } from './blocks';
 import { runBenchmark, BenchResult } from './benchmark';
-import { assemble } from './assembler';
+import { assembleToModules, buildLoadedProgram } from './assembler';
+import { reorderModules } from './linker';
 import {
   createInitialMachine,
   stepCompiled,
@@ -33,10 +34,13 @@ import {
   SavedSessionRecord,
 } from './storage';
 import {
+  BreakpointIdentity,
   DebugState,
   EngineMode,
   LoadedProgram,
   MachineState,
+  ModuleObject,
+  PendingBreakpoint,
   SourceError,
   TraceEvent,
 } from './types';
@@ -45,6 +49,11 @@ import { clampInt, sleep, yieldToUi } from './util';
 const EVENT_CAP = 400;
 export const DEFAULT_BUDGET = 20000;
 export const DEFAULT_SPEED_MS = 20;
+
+/** 断点身份键：模块名 + 模块内指令序号，与数值 PC 解耦。 */
+function bpKey(id: BreakpointIdentity): string {
+  return `${id.moduleName}::${id.localIndex}`;
+}
 
 export interface Notice {
   kind: 'info' | 'success' | 'error';
@@ -59,7 +68,14 @@ export interface StudioSnapshot {
   loadErrors: SourceError[];
   machine: MachineState;
   debug: DebugState;
+  /** 当前映像中生效断点对应的全局源码行（供编辑器行号槽显示） */
   breakpointLines: number[];
+  /** 全部已配置断点的源指令身份（含尚未在当前映像命中的待重挂项） */
+  breakpointIdentities: BreakpointIdentity[];
+  /** 重链接后无法对应到新映像的断点：标待重挂，绝不套用旧数值地址 */
+  pendingBreakpoints: PendingBreakpoint[];
+  /** 当前链接的模块顺序（模块名） */
+  moduleOrder: string[];
   mode: EngineMode;
   speedMs: number;
   budget: number;
@@ -81,6 +97,9 @@ function initialSnapshot(): StudioSnapshot {
     machine: createInitialMachine(),
     debug: { status: 'ready', reason: null },
     breakpointLines: [],
+    breakpointIdentities: [],
+    pendingBreakpoints: [],
+    moduleOrder: [],
     mode: 'decode',
     speedMs: DEFAULT_SPEED_MS,
     budget: DEFAULT_BUDGET,
@@ -100,8 +119,15 @@ export class Studio {
   snap: StudioSnapshot = initialSnapshot();
 
   private listeners = new Set<() => void>();
-  private bpLines = new Set<number>();
+  /** 断点身份集合（键 = 模块名::本地指令序号）；与数值地址解耦 */
+  private bpIds = new Map<string, BreakpointIdentity>();
+  /** 当前映像下，断点身份解析出的全局源码行集合（运行循环断点门用） */
+  private bpLineSet = new Set<number>();
   private compiled: CompiledProgram | null = null;
+  /** 最近一次成功汇编的模块目标（换序重链接复用，不重新解析源码） */
+  private moduleObjects: ModuleObject[] | null = null;
+  /** 最近一次成功汇编的入口符号与模块顺序 */
+  private entrySymbol: string | null = null;
 
   /** 装载代次：每次成功/失败的装载尝试与重置都会 +1，旧循环据此退出。 */
   private generation = 0;
@@ -140,48 +166,133 @@ export class Studio {
     }
   }
 
+  // ---- 断点身份迁移 ------------------------------------------------------
+
+  /**
+   * 把已配置的断点身份投影到新映像：
+   *  - 能在 sourceMap 找到同（模块, 本地指令序号）的，迁移为该指令的新全局行号/PC；
+   *  - 找不到的标“待重挂”，绝不把旧数值地址套到新程序。
+   * 返回生效行集合与待重挂列表。
+   */
+  private projectBreakpoints(program: LoadedProgram): {
+    lines: Set<number>;
+    pending: PendingBreakpoint[];
+  } {
+    const lines = new Set<number>();
+    const pending: PendingBreakpoint[] = [];
+    for (const id of this.bpIds.values()) {
+      let hitGlobalLine: number | null = null;
+      for (const ins of program.instructions) {
+        if (ins.moduleName === id.moduleName && ins.localIndex === id.localIndex) {
+          hitGlobalLine = ins.line;
+          break;
+        }
+      }
+      if (hitGlobalLine !== null) {
+        lines.add(hitGlobalLine);
+      } else {
+        pending.push({
+          identity: id,
+          reason: `模块 ${id.moduleName} 的第 ${id.localIndex + 1} 条指令在新映像中不存在（模块被删改/缩短），旧地址不再套用，待源码恢复后自动重挂。`,
+        });
+      }
+    }
+    return { lines, pending };
+  }
+
+  /** 由全局源码行找到对应指令的断点身份；该行无指令时返回 null。 */
+  private identityAtLine(program: LoadedProgram, line: number): BreakpointIdentity | null {
+    const ins = program.instructions.find((x) => x.line === line);
+    if (!ins || ins.moduleName === undefined || ins.localIndex === undefined) return null;
+    return { moduleName: ins.moduleName, localIndex: ins.localIndex, globalLine: ins.line };
+  }
+
+  /** 装载成功后的统一收尾：作废旧运行、编译块、按入口重置机器态、迁移断点。 */
+  private commitProgram(program: LoadedProgram, moduleObjects: ModuleObject[]): void {
+    this.generation += 1;
+    this.runToken += 1;
+    this.cancelRequested = true;
+    this.bypassPc = null;
+
+    this.moduleObjects = moduleObjects;
+    this.entrySymbol = program.entrySymbol;
+    this.compiled = compileBlocks(program);
+
+    const { lines, pending } = this.projectBreakpoints(program);
+    this.bpLineSet = lines;
+
+    this.snap = {
+      ...this.snap,
+      program,
+      programName: program.name,
+      loadErrors: [],
+      // 重置 PC 到入口导出标签的最终地址，而非总是 0
+      machine: createInitialMachine(program.entryPc),
+      debug: { status: 'ready', reason: null },
+      events: [],
+      breakpointLines: [...lines].sort((a, b) => a - b),
+      breakpointIdentities: [...this.bpIds.values()],
+      pendingBreakpoints: pending,
+      moduleOrder: program.layout.map((l) => l.moduleName),
+      bench: null,
+      benchRunning: false,
+    };
+    this.emit();
+  }
+
   // ---- 装载 / 重置 -------------------------------------------------------
 
   /**
-   * 装载编辑稿。成功才替换只读程序并把机器态重置为装载初态（全零、PC=0），
-   * 同时递增代次/令牌终止任何在途运行；失败仅记录行号错误，
-   * 当前已装载程序、机器态乃至正在运行的循环都原样保留
-   * （“编辑未装载不改变当前执行”）。
+   * 装载编辑稿（模块汇编 + 全量重链接）。成功才替换只读程序并把机器态重置到入口地址，
+   * 同时递增代次/令牌终止任何在途运行、按源指令身份迁移断点；
+   * 失败仅记录行号错误，当前已装载的机器映像、机器态、断点乃至正在运行的循环都原样保留
+   * （“链接失败保原机器映像 / 编辑未装载不改变当前执行”）。
    */
   loadSource(source: string, name?: string): { ok: boolean; errors?: SourceError[]; program?: LoadedProgram } {
-    // 先做装载前校验：失败时不触碰任何执行态与运行令牌
-    const result = assemble(source, name ?? this.snap.programName);
+    // 先做模块汇编：失败时不触碰任何执行态与运行令牌
+    const compiled = assembleToModules(source);
+    if (!compiled.ok) {
+      this.snap = { ...this.snap, loadErrors: compiled.errors };
+      this.emit();
+      return { ok: false, errors: compiled.errors };
+    }
+
+    // 再做全量链接：构造候选完整映像并核验重复导出/未定义符号/越界/映射/入口
+    const result = buildLoadedProgram(
+      compiled.modules,
+      compiled.entrySymbol,
+      source,
+      name ?? this.snap.programName,
+    );
     if (!result.ok) {
       this.snap = { ...this.snap, loadErrors: result.errors };
       this.emit();
       return { ok: false, errors: result.errors };
     }
 
-    // 装载成功：让任何在途运行/旧回调立即失效，旧块随旧程序被丢弃
-    this.generation += 1;
-    this.runToken += 1;
-    this.cancelRequested = true;
-    this.bypassPc = null;
-
-    const program = result.program;
-    this.compiled = compileBlocks(program);
-    this.snap = {
-      ...this.snap,
-      program,
-      programName: program.name,
-      loadErrors: [],
-      machine: createInitialMachine(),
-      debug: { status: 'ready', reason: null },
-      events: [],
-      breakpointLines: [...this.bpLines].sort((a, b) => a - b),
-      bench: null,
-      benchRunning: false,
-    };
-    this.emit();
-    return { ok: true, program };
+    this.commitProgram(result.program, compiled.modules);
+    return { ok: true, program: result.program };
   }
 
-  /** 重置回“装载初态”：保留程序、断点与设置，机器态全零、PC=0。 */
+  /**
+   * 模块换序：复用最近一次成功汇编的模块目标，按新顺序全量重链接。
+   * 链接失败（如新顺序触发问题）时保留当前映像；成功后重置到入口并迁移断点。
+   */
+  reorderModuleOrder(orderedNames: string[]): { ok: boolean; errors?: SourceError[] } {
+    if (!this.moduleObjects || !this.snap.program) return { ok: false };
+    const reordered = reorderModules(this.moduleObjects, orderedNames);
+    const program = this.snap.program;
+    const result = buildLoadedProgram(reordered, this.entrySymbol, program.source, program.name);
+    if (!result.ok) {
+      this.notify('error', `模块换序链接失败，已保留当前映像：${result.errors[0]?.message ?? ''}`);
+      return { ok: false, errors: result.errors };
+    }
+    this.commitProgram(result.program, reordered);
+    this.notify('success', `已按新顺序重链接 ${reordered.length} 个模块，PC 重置到入口 ${result.program.entryPc}。`);
+    return { ok: true };
+  }
+
+  /** 重置回“装载初态”：保留程序、断点与设置，机器态全零、PC 回到入口最终地址。 */
   reset(): void {
     if (!this.snap.program) return;
     this.generation += 1;
@@ -190,7 +301,7 @@ export class Studio {
     this.bypassPc = null;
     this.snap = {
       ...this.snap,
-      machine: createInitialMachine(),
+      machine: createInitialMachine(this.snap.program.entryPc),
       debug: { status: 'ready', reason: null },
       events: [],
     };
@@ -199,10 +310,48 @@ export class Studio {
 
   // ---- 断点 / 设置 -------------------------------------------------------
 
+  /**
+   * 切换某全局源码行上的断点（按源指令身份登记）。
+   * 行号槽对无指令行的点击会被 identityAtLine 忽略，不产生空断点。
+   */
   toggleBreakpoint(line: number): void {
-    if (this.bpLines.has(line)) this.bpLines.delete(line);
-    else this.bpLines.add(line);
-    this.snap = { ...this.snap, breakpointLines: [...this.bpLines].sort((a, b) => a - b) };
+    const program = this.snap.program;
+    if (!program) return;
+    const id = this.identityAtLine(program, line);
+    if (!id) return;
+    const key = bpKey(id);
+    if (this.bpIds.has(key)) {
+      this.bpIds.delete(key);
+    } else {
+      this.bpIds.set(key, id);
+    }
+    const { lines, pending } = this.projectBreakpoints(program);
+    this.bpLineSet = lines;
+    this.snap = {
+      ...this.snap,
+      breakpointLines: [...lines].sort((a, b) => a - b),
+      breakpointIdentities: [...this.bpIds.values()],
+      pendingBreakpoints: pending,
+    };
+    this.emit();
+  }
+
+  /** 移除一个待重挂断点（按身份键）。 */
+  removePendingBreakpoint(moduleName: string, localIndex: number): void {
+    this.bpIds.delete(bpKey({ moduleName, localIndex, globalLine: 0 }));
+    const program = this.snap.program;
+    if (program) {
+      const { lines, pending } = this.projectBreakpoints(program);
+      this.bpLineSet = lines;
+      this.snap = {
+        ...this.snap,
+        breakpointLines: [...lines].sort((a, b) => a - b),
+        breakpointIdentities: [...this.bpIds.values()],
+        pendingBreakpoints: pending,
+      };
+    } else {
+      this.snap = { ...this.snap, breakpointIdentities: [...this.bpIds.values()] };
+    }
     this.emit();
   }
 
@@ -324,9 +473,9 @@ export class Studio {
         return;
       }
 
-      // 断点门：在目标指令执行前暂停
+      // 断点门：在目标指令执行前暂停（行集合已按源指令身份投影到当前映像）
       const line = program.instructions[pc].line;
-      if (this.bpLines.has(line) && this.bypassPc !== pc) {
+      if (this.bpLineSet.has(line) && this.bypassPc !== pc) {
         this.bypassPc = null;
         this.snap = {
           ...this.snap,
@@ -441,7 +590,10 @@ export class Studio {
       sourceHash: program.sourceHash,
       source: program.source,
       programName: this.snap.programName,
-      breakpoints: [...this.bpLines].sort((a, b) => a - b),
+      breakpoints: [...this.bpLineSet].sort((a, b) => a - b),
+      breakpointIdentities: [...this.bpIds.values()],
+      moduleOrder: this.snap.moduleOrder,
+      entrySymbol: program.entrySymbol,
       mode: this.snap.mode,
       speedMs: this.snap.speedMs,
       budget: this.snap.budget,
@@ -477,9 +629,24 @@ export class Studio {
       return null;
     }
 
-    const assembled = assemble(record.source, record.programName);
+    // 先汇编为模块目标；若存档记录了模块顺序，按该顺序重链接（程序身份只依赖源码，与顺序无关）
+    const compiledMods = assembleToModules(record.source);
+    if (!compiledMods.ok) {
+      this.notify('error', `存档中的程序无法重新装载：第 ${compiledMods.errors[0]?.line ?? '?'} 行 ${compiledMods.errors[0]?.message ?? ''}`);
+      return null;
+    }
+    const orderedMods =
+      record.moduleOrder && record.moduleOrder.length > 0
+        ? reorderModules(compiledMods.modules, record.moduleOrder)
+        : compiledMods.modules;
+    const assembled = buildLoadedProgram(
+      orderedMods,
+      record.entrySymbol ?? compiledMods.entrySymbol,
+      record.source,
+      record.programName,
+    );
     if (!assembled.ok) {
-      this.notify('error', `存档中的程序无法重新装载：第 ${assembled.errors[0]?.line ?? '?'} 行 ${assembled.errors[0]?.message ?? ''}`);
+      this.notify('error', `存档重链接失败：${assembled.errors[0]?.message ?? ''}`);
       return null;
     }
     if (assembled.program.id !== record.programId || assembled.program.sourceHash !== record.sourceHash) {
@@ -487,10 +654,24 @@ export class Studio {
       return null;
     }
 
-    // loadSource 会使旧循环失效并重置到初态，随后我们用存档机器态覆盖
-    this.loadSource(record.source, record.programName);
+    // 恢复断点身份：优先用存档中的源指令身份；旧存档只有行号时按当前映像反查身份
+    this.bpIds = new Map();
+    if (record.breakpointIdentities && record.breakpointIdentities.length > 0) {
+      for (const id of record.breakpointIdentities) {
+        this.bpIds.set(bpKey(id), id);
+      }
+    } else {
+      for (const line of record.breakpoints ?? []) {
+        const id = this.identityAtLine(assembled.program, line);
+        if (id) this.bpIds.set(bpKey(id), id);
+      }
+    }
+
+    // commitProgram 使旧循环失效、编译块、按入口重置，并把断点身份投影到该映像
+    this.commitProgram(assembled.program, orderedMods);
+
     const restoredMachine = sanitizeMachine(record.machine, assembled.program.instructions.length);
-    const machine: MachineState = restoredMachine ?? createInitialMachine();
+    const machine: MachineState = restoredMachine ?? createInitialMachine(assembled.program.entryPc);
     // 存档时若恰好在运行态（快照瞬间），恢复后转为“已恢复暂停”，由用户决定继续
     const debug: DebugState =
       record.debug && record.debug.status === 'running'
@@ -499,12 +680,10 @@ export class Studio {
           ? record.debug
           : { status: 'ready', reason: null };
 
-    this.bpLines = new Set((record.breakpoints ?? []).filter((l) => Number.isInteger(l) && l > 0));
     this.snap = {
       ...this.snap,
       machine,
       debug,
-      breakpointLines: [...this.bpLines].sort((a, b) => a - b),
       mode: record.mode === 'blocks' ? 'blocks' : 'decode',
       speedMs: clampInt(record.speedMs ?? DEFAULT_SPEED_MS, 0, 200),
       budget: clampInt(record.budget ?? DEFAULT_BUDGET, 1, 1_000_000),

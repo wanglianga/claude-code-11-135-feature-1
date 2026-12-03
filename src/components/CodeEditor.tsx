@@ -22,6 +22,8 @@ interface CodeEditorProps {
   pcLine: number | null;
   /** 装载错误涉及的源码行 */
   errorLines: number[];
+  /** 每行（1-based）所属模块名；单文件程序为 null */
+  lineModule?: (string | null)[];
   onToggleBreakpoint: (line: number) => void;
 }
 
@@ -33,7 +35,7 @@ const PAD_Y = 10;
  * 三者滚动同步。断点点击、PC 行/错误行高亮、Tab 缩进、错误行闪烁均在此实现。
  */
 export const CodeEditor = forwardRef<CodeEditorHandle, CodeEditorProps>(function CodeEditor(
-  { value, onChange, breakpointLines, pcLine, errorLines, onToggleBreakpoint },
+  { value, onChange, breakpointLines, pcLine, errorLines, lineModule, onToggleBreakpoint },
   ref,
 ) {
   const taRef = useRef<HTMLTextAreaElement | null>(null);
@@ -46,6 +48,12 @@ export const CodeEditor = forwardRef<CodeEditorHandle, CodeEditorProps>(function
   const lines = value.split('\n');
   const bpSet = new Set(breakpointLines);
   const errSet = new Set(errorLines);
+  // 给每个模块名分配一个稳定的色号（0..N-1），用于行号槽色条
+  const modColorIndex = new Map<string, number>();
+  for (const name of lineModule ?? []) {
+    if (name && !modColorIndex.has(name)) modColorIndex.set(name, modColorIndex.size);
+  }
+  const modAt = (lineNo: number): string | null => lineModule?.[lineNo] ?? null;
 
   const syncScroll = useCallback(() => {
     const ta = taRef.current;
@@ -118,6 +126,8 @@ export const CodeEditor = forwardRef<CodeEditorHandle, CodeEditorProps>(function
             const isBp = bpSet.has(lineNo);
             const isPc = pcLine === lineNo;
             const isErr = errSet.has(lineNo);
+            const mod = modAt(lineNo);
+            const colorIdx = mod ? modColorIndex.get(mod) ?? 0 : -1;
             return (
               <button
                 type="button"
@@ -127,13 +137,16 @@ export const CodeEditor = forwardRef<CodeEditorHandle, CodeEditorProps>(function
                   isBp ? 'is-bp' : '',
                   isPc ? 'is-pc' : '',
                   isErr ? 'is-err' : '',
+                  mod ? 'has-module' : '',
                 ].join(' ')}
                 style={{ height: LINE_H }}
                 onClick={() => onToggleBreakpoint(lineNo)}
                 title={
-                  isBp
-                    ? `第 ${lineNo} 行：断点已设置（点击移除）`
-                    : `在第 ${lineNo} 行设置/移除断点（仅含指令的行有效）`
+                  mod
+                    ? `模块 ${mod} · 第 ${lineNo} 行${isBp ? '：断点已设置（点击移除）' : '：点击设置/移除断点'}`
+                    : isBp
+                      ? `第 ${lineNo} 行：断点已设置（点击移除）`
+                      : `在第 ${lineNo} 行设置/移除断点（仅含指令的行有效）`
                 }
                 aria-label={`第 ${lineNo} 行断点切换`}
               >
@@ -141,6 +154,7 @@ export const CodeEditor = forwardRef<CodeEditorHandle, CodeEditorProps>(function
                   {isBp ? <span className="bp-dot" /> : <span className="bp-dot bp-dot-empty" />}
                 </span>
                 <span className="gutter-pc-slot">{isPc ? <span className="pc-arrow">▶</span> : null}</span>
+                {mod ? <span className={`gutter-mod-chip mod-c${colorIdx % 6}`} aria-hidden="true">{mod.slice(0, 2)}</span> : null}
                 <span className="gutter-line-no">{lineNo}</span>
               </button>
             );

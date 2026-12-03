@@ -44,8 +44,24 @@
   断点/引擎/速度/预算与**完整机器态**（R0–R3、256 内存字、PC、步数、HALT/取指错误与暂停原因）；
   刷新页面后可恢复现场继续调试。旧运行回调通过 generation/runToken 代次令牌失效，
   **不可能推进新装载的程序**。
-- **自带 5 个程序**：题目指定回绕用例、热循环基准、求和+LOAD 读回、缺少 HALT 的取指越界演示、
-  多错误示例。
+- **自带 6 个程序**：题目指定回绕用例、热循环基准、求和+LOAD 读回、**多模块链接（A/B/C 导出导入 loop）**、
+  缺少 HALT 的取指越界演示、多错误示例。
+- **模块汇编与链接（本版新增）**：
+  - `.MODULE 名字` 划分模块，每个模块有**独立本地标签**命名空间（不同模块允许同名本地标签）；
+    `.EXPORT 符号` 显式导出、`.IMPORT 符号` 显式导入、`.ENTRY 符号` 指定入口导出标签。
+  - 引用未导入的外部符号、本地标签与导入同名、导出未定义标签、模块重名、空模块等都在装载前按行拒绝。
+  - 汇编期模块目标只保留**指令对象、导出相对索引、未定符号引用（重定位项）与源码映射**，
+    **绝不猜测最终地址**；链接器按用户确定的模块顺序把代码从 0 连续拼接，
+    再把每条 `JNZ` 的标签操作数重定位为**最终指令下标**。
+  - 链接先构造候选完整映像，再统一核验**重复导出、未定义符号、越界跳转、源码映射、入口导出**，
+    全部通过才装载；任一失败都拒绝并**保留上一版机器映像**（链接失败保原机器映像）。
+    循环导入只要符号都能解析即合法。
+  - 改长某模块会平移后续模块基址，所有使用者的跳转引用在重链接时统一更新
+    （A 前插一条，B 的 `loop` 全局下标 3→4，C 的引用自动跟随，不能只重编 A）。
+  - **程序入口**为一个导出标签，重置后 PC 回到它的最终地址而非总为 0；内存仍独立，本版不引入数据段地址。
+  - 调试器可从任一运行指令回溯到**模块、源码行与符号**；断点按“**模块 + 模块内指令序号**”身份迁移，
+    新映像找不到同源指令时标“**待重挂**”，绝不把旧数值地址套到新程序。
+  - “模块与链接”页签展示每模块基址/长度/导出（最终地址）/导入/重定位项，并支持上移/下移模块触发全量重链接。
 
 ---
 
@@ -114,6 +130,22 @@ docker run -d --name asm-studio -p 8080:80 asm-studio
 连续运行 → 命中第 8 行（已执行 4 条 MOV）；每次“继续”恰好执行一轮 4 条指令并在同一行再次命中；
 移除断点后运行到 HALT，最终 R1=3000、内存[16]=3000、步数 12005。
 
+### 模块汇编与链接验证（A/B/C）
+
+选择预设「多模块链接（A/B/C · 导出导入 loop）」并点 **装载**，打开「模块与链接」页签：
+
+| 检查点 | 预期 |
+| --- | --- |
+| 模块布局 | A 基址 0（2 条）、B 基址 2（3 条）、C 基址 5（3 条）；代码从 0 连续拼接 |
+| `loop` 最终地址 | B 第二条指令：base 2 + 本地序号 1 = **全局下标 3**；C 中 `.IMPORT loop` 的 JNZ 重定位到 3 |
+| 程序入口 | `.ENTRY start` → 入口 PC=0；重置后 PC 回到入口地址 |
+| 改长 A | 在 A 的 `start:` 后插一条指令再装载：B 基址变 3、`loop` 平移到 **4**，C 的引用自动更新到 4（不能只重编 A） |
+| 模块换序 | 页签内把 B 上移到首位：入口 `start` 变为 PC=3，C 的外部 JNZ 跟随到 `loop` 新地址 1 |
+| 错误拒绝 | 两个模块 `.EXPORT` 同名、引用未 `.IMPORT` 的符号、本地标签与导入同名、`.ENTRY` 未导出等均按行拒绝，且**当前映像不变** |
+| 断点迁移 | 在 B 的 `loop` 行设断点后改长 A 重链接：断点按“模块+本地指令序号”迁到新行；删除对应指令后断点进“待重挂”，不套用旧地址 |
+
+自动化断言见 `src/vm/linker.test.ts`（18 例）与 `src/vm/studio-module.test.ts`（8 例）。
+
 ---
 
 ## 4. 目录结构
@@ -125,26 +157,28 @@ src/
   styles.css              # 深色 IDE 主题（含响应式）
   hooks/useStudio.ts      # 控制器 → React 的 rAF 合并订阅
   vm/
-    types.ts              # VM/机器态/事件/错误类型
-    assembler.ts          # 词法/语法/语义校验 + 行号错误定位 + 标签解析
-    engine.ts             # 解码解释、原子状态转移、逐条参考执行
-    blocks.ts             # 基本块划分与内部操作编译
+    types.ts              # VM/机器态/事件/错误/模块目标/重定位/链接映像类型
+    assembler.ts          # 词法/语法/语义校验 + 模块级汇编（独立本地标签/导出导入/重定位项）
+    linker.ts             # 全量链接：连续拼基址、重定位回填、重复导出/未定义/越界/映射核验
+    engine.ts             # 解码解释、原子状态转移、入口 PC、逐条参考执行、PC 溯源
+    blocks.ts             # 基本块划分与内部操作编译（跳转目标取重定位结果）
     benchmark.ts          # 解码 vs 块编译热循环基准与等价校验
-    storage.ts            # IndexedDB 存档层 + 机器态清洗
-    studio.ts             # 控制器：装载/单步/运行循环/断点绕过/预算/代次令牌/存档
-    presets.ts            # 5 个内置虚构程序
+    storage.ts            # IndexedDB 存档层 + 机器态清洗（含断点身份/模块顺序）
+    studio.ts             # 控制器：模块链接/换序重链接/断点身份迁移/待重挂/代次令牌/存档
+    presets.ts            # 6 个内置虚构程序（含多模块 A/B/C）
     util.ts               # 哈希/格式化/异步工具
-    *.test.ts(x)          # vitest 测试（含 jsdom DOM 交互测试）
+    *.test.ts(x)          # vitest 测试（含链接器/Studio 模块重链接/jsdom DOM 交互）
   components/
-    CodeEditor.tsx        # 行号槽/断点/PC 行/错误行/滚动同步/跳转
+    CodeEditor.tsx        # 行号槽/断点/PC 行/错误行/模块色标/滚动同步/跳转
+    ModulePanel.tsx       # 模块布局/导出导入/重定位展示与换序重链接
     MemoryCanvas.tsx      # Canvas 256 内存格可视化与交互
     RegisterPanel.tsx      # R0–R3 卡片
-    ExplainPanel.tsx       # 逐条解码解释 + 差异
-    TraceLog.tsx          # 执行日志
-    BreakpointPanel.tsx    # 断点列表
+    ExplainPanel.tsx       # 逐条解码解释 + 差异 + 模块溯源
+    TraceLog.tsx          # 执行日志（带模块名）
+    BreakpointPanel.tsx    # 断点身份列表与待重挂断点
     SavePanel.tsx          # IndexedDB 存档/恢复/删除
     BenchmarkPanel.tsx     # 基准结果 + Canvas 柱状图
-    HelpCard.tsx          # 指令集参考
+    HelpCard.tsx          # 指令集与模块链接规则
     pauseText.ts          # 暂停原因文案
 Dockerfile / nginx.conf / docker-compose.yml
 ```
@@ -161,26 +195,35 @@ Dockerfile / nginx.conf / docker-compose.yml
   异步循环在每个指令边界检查，令牌不符立即退出且不写状态。失败装载不触碰令牌与执行态。
 - **存档身份**：记录 `prog-<fnv1a(source)>` 与源码指纹；恢复时重新汇编并比对身份，
   再经 `sanitizeMachine` 校验长度/范围后回填完整机器态。
+- **模块汇编与链接分离**：`assembleSection` 只产出模块目标（模块内相对下标、导出相对索引、
+  符号重定位项、源码映射），**汇编期不写最终地址**；`linkModules` 按模块顺序从 0 连续拼基址，
+  先建候选完整映像与全局导出表，再统一核验并把 JNZ 重定位为最终下标，任一核验失败即整体拒绝
+  （`Studio.loadSource` 因而能做到链接失败保原机器映像）。
+- **断点身份而非数值地址**：断点登记为 `(模块名, 模块内指令序号)`；每次重链接后 `projectBreakpoints`
+  按 `sourceMap` 重新投影为当前全局行，找不到的进 `pendingBreakpoints` 待重挂，旧 PC 永不被复用。
 
 ## 6. 本环境实际验证记录
 
 以下均为在当前隔离容器（Node v22.14.0、npm 10.9.2）中**实际执行**的结果：
 
-- `npx tsc --noEmit`：通过（0 错误）。
-- `npm test`（vitest）：**7 个测试文件、44 个用例全部通过**，覆盖：
+- `node_modules/.bin/tsc --noEmit`：通过（0 错误）。
+- `npm test`（vitest）：**9 个测试文件、71 个用例全部通过**，在原有 44 例基础上新增 27 例，覆盖：
   - 题目回绕用例（R0=0、mem[7]=0、HALT 时 PC=4、5 步）；
   - 全部装载拒绝类错误的行号/错误码（重复/未定义/越界标签、非法地址/立即数/寄存器/参数类型）；
   - ADD 回绕、JNZ 跳转、LOAD/STORE、取指越界机器态不变、HALT PC 保持；
-  - 逐条解码 vs 基本块编译在热循环与随机循环上**逐步机器态 deep equal**；
+  - 逐条解码 vs 基本块编译在热循环、随机循环与**多模块程序**上逐步机器态 deep equal；
   - Studio 断点命中/继续一次性绕过/循环再命中、预算暂停、手动暂停、取指错误；
   - 代次令牌下旧运行循环不推进新程序；失败装载不影响在途运行；
   - IndexedDB（fake-indexeddb）保存/恢复身份与完整机器态、身份篡改拒绝、删除；
-  - App SSR 组装冒烟与 **jsdom 真实 DOM 交互 5 项**（点击单步见 R0=FFFF、继续到 HALT 见 R0=0000、
-    第 5 行断点命中步数=2、绕过后续跑 HALT、错误预设保留旧程序）。
-- `npm run build`：成功，产出 `dist/index.html` + CSS ~24.8KB、JS ~289KB（gzip ~92KB）。
-- `vite preview` 启动后 `curl` 校验 `/`、JS/CSS 资产均 HTTP 200。
-- 真实 Chromium 截图验证**未完成**：已从 npmmirror 下载 Chrome for Testing 145 并补齐本地
-  依赖库，但该 WSL2 容器内 Chrome 启动即 crashpad/core dump（`chrome_crashpad_handler` 异常、
-  主进程 SIGTRAP），属容器运行时限制；浏览器内 Canvas 绘制与真实 IndexedDB 路径由上述
-  jsdom/Node 测试与类型检查覆盖。Docker 镜像构建未在本机执行（环境无 docker CLI/守护进程），
+  - App SSR 组装冒烟与 **jsdom 真实 DOM 交互 6 项**（含多模块面板渲染与换序后入口 PC 改变）；
+  - **模块目标**：独立本地标签、导出相对索引、重定位项不含最终地址、跨模块同名本地标签独立解析；
+  - **链接**：从 0 连续拼基址、loop 初始全局下标 3、A 加一条后平移到 4 且 C 引用同步更新、
+    模块换序重排、循环导入可解析、重复导出/未定义导入/导入本地同名/导出未定义/入口未导出/空模块/模块重名拒绝；
+  - **Studio 重链接**：入口 PC 重置到导出最终地址、改长模块断点身份迁移、源指令删除转待重挂且不套旧地址、
+    链接失败保原机器映像、换序再换回布局与引用恢复。
+- `npm run build`：成功，产出 `dist/index.html` + CSS ~27.2KB、JS ~309.6KB（gzip ~98.4KB）。
+- `vite preview` 启动后 `curl` 校验 `/` 返回 HTTP 200 且标题为“汇编教学调试台 · ASM Studio”。
+- 真实 Chromium 截图验证**未完成**：容器内 Chrome 启动即 crashpad/core dump（运行时限制）；
+  浏览器内 Canvas 绘制与真实 IndexedDB 路径由上述 jsdom/Node 测试与类型检查覆盖。
+  Docker 镜像构建未在本机执行（环境无 docker CLI/守护进程），
   Dockerfile/Compose 按标准多阶段流程编写，可在装有 Docker 的环境一键构建。
